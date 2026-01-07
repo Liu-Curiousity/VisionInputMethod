@@ -4,13 +4,72 @@ from mediapipe.tasks import python
 from mediapipe.tasks.python import vision
 
 
+def _euclidean_3d(p1, p2):
+    dx = float(p1[0] - p2[0])
+    dy = float(p1[1] - p2[1])
+    dz = float(p1[2] - p2[2])
+    return (dx * dx + dy * dy + dz * dz) ** 0.5
+
+
+def compute_thumb_to_finger_joint_distances_3d(hand_landmarks):
+    """计算拇指指尖到（食指/中指/无名指）三个关节的 9 个三维距离。
+
+    这里用 MediaPipe 返回的 (x, y, z) 归一化坐标直接算 3D 欧氏距离。
+    输出单位是“归一化坐标单位”（不是像素，也不是厘米）。
+
+    关节选择：每根手指取 3 个点：MCP、PIP、TIP。
+    - 食指: 6(MCP), 7(PIP), 8(TIP)
+    - 中指: 10(MCP), 11(PIP), 12(TIP)
+    - 无名指: 14(MCP), 15(PIP), 16(TIP)
+    拇指指尖：4(TIP)
+
+    Args:
+        hand_landmarks: 单只手的 21 个归一化关键点。
+
+    Returns:
+        dict[str, float]: 键为关系名，值为 3D 距离。
+    """
+
+    def to_xyz(idx):
+        lm = hand_landmarks[idx]
+        return (lm.x, lm.y, lm.z)
+
+    thumb_tip = to_xyz(4)
+
+    targets = {
+        "index": [6, 7, 8],
+        "middle": [10, 11, 12],
+        "ring": [14, 15, 16],
+    }
+
+    out = {}
+    for finger_name, joint_indices in targets.items():
+        for idx in joint_indices:
+            p = to_xyz(idx)
+            out[f"to_{finger_name}_{idx}"] = _euclidean_3d(thumb_tip, p)
+
+    return out
+
+
+def print_thumb_distances(distances, hand_index=0):
+    """把 9 个距离打印到命令行（3D 归一化距离）。"""
+    # 固定输出顺序，方便你直接读取
+    keys_order = [
+        "to_index_6", "to_index_7", "to_index_8",
+        "to_middle_10", "to_middle_11", "to_middle_12",
+        "to_ring_14", "to_ring_15", "to_ring_16",
+    ]
+    parts = [f"{k}={distances[k]:.4f}" for k in keys_order if k in distances]
+    print(f"[hand {hand_index}] " + ", ".join(parts))
+
+
 def draw_hand_landmarks(
-    image,
-    hand_landmarks_list,
-    point_color=(0, 255, 0),
-    line_color=(0, 255, 255),
-    point_radius=5,
-    line_thickness=2,
+        image,
+        hand_landmarks_list,
+        point_color=(0, 255, 0),
+        line_color=(0, 255, 255),
+        point_radius=5,
+        line_thickness=2,
 ):
     """在 OpenCV BGR 图像上绘制手部关键点与骨架线（只用 cv2.circle/cv2.line）。
 
@@ -94,6 +153,12 @@ with vision.HandLandmarker.create_from_options(options) as landmarker:
         # 3. 处理帧数据（自动处理格式转换）
         mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=cv2.cvtColor(image, cv2.COLOR_BGR2RGB))
         result = landmarker.detect_for_video(mp_image, frame_timestamp_ms)
+
+        # 距离打印：拇指指尖到（食指/中指/无名指）三个关节，共 9 个 3D 距离
+        if result.hand_landmarks:
+            for hi, hand_landmarks in enumerate(result.hand_landmarks):
+                distances = compute_thumb_to_finger_joint_distances_3d(hand_landmarks)
+                print_thumb_distances(distances, hand_index=hi)
 
         # 绘制结果（只用 OpenCV 的 circle/line；骨架连接自行实现）
         draw_hand_landmarks(image, result.hand_landmarks)
