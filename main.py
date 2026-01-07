@@ -5,9 +5,9 @@ from mediapipe.tasks.python import vision
 
 # 每个距离一个独立阈值（3D 归一化距离单位）。先全部给 0.1，后续你可以单独调。
 TOUCH_THRESHOLDS = {
-    "to_index_8": 0.18,
-    "to_middle_12": 0.18,
-    "to_ring_16": 0.18,
+    "to_index_8": 0.55,
+    "to_middle_12": 0.55,
+    "to_ring_16": 0.55,
 }
 
 
@@ -69,11 +69,30 @@ def _euclidean_3d(p1, p2):
     return (dx * dx + dy * dy + dz * dz) ** 0.5
 
 
-def compute_thumb_to_finger_tip_distances_3d(hand_landmarks):
+def _hand_size_scale(hand_landmarks):
+    """估计手的“尺度”（用于归一化距离），让阈值不随远近变化。
+
+    选用 wrist(0) 到 middle_mcp(9) 的 3D 距离作为尺度：
+    - 相对稳定，不太受手指张合影响
+    - 随手靠近/远离镜头会同比例变化
+
+    Returns:
+        float: 尺度值；极端情况下返回一个很小的正数避免除零。
+    """
+
+    wrist = hand_landmarks[0]
+    middle_mcp = hand_landmarks[9]
+    scale = _euclidean_3d((wrist.x, wrist.y, wrist.z), (middle_mcp.x, middle_mcp.y, middle_mcp.z))
+    return max(scale, 1e-6)
+
+
+def compute_thumb_to_finger_tip_distances_3d(hand_landmarks, *, normalize_by_hand_size=True):
     """计算拇指指尖到（食指/中指/无名指）指尖的 3 个三维距离。
 
+    默认会按“手的大小”做归一化：distance / hand_scale。
+    这样同样的手势，手离镜头远近变化时，输出更稳定，阈值也更好调。
+
     用 MediaPipe 返回的 (x, y, z) 归一化坐标直接算 3D 欧氏距离。
-    输出单位是“归一化坐标单位”（不是像素，也不是厘米）。
 
     点位：
     - 拇指指尖：4
@@ -83,7 +102,8 @@ def compute_thumb_to_finger_tip_distances_3d(hand_landmarks):
 
     Returns:
         dict[str, float]:
-            to_index_8 / to_middle_12 / to_ring_16 三个键的 3D 距离。
+            to_index_8 / to_middle_12 / to_ring_16 三个键的距离。
+            若 normalize_by_hand_size=True，则是“按手大小归一化后”的无量纲值。
     """
 
     def to_xyz(idx):
@@ -98,15 +118,18 @@ def compute_thumb_to_finger_tip_distances_3d(hand_landmarks):
         "ring": 16,
     }
 
+    scale = _hand_size_scale(hand_landmarks) if normalize_by_hand_size else 1.0
+
     out = {}
     for finger_name, idx in targets.items():
-        out[f"to_{finger_name}_{idx}"] = _euclidean_3d(thumb_tip, to_xyz(idx))
+        raw_dist = _euclidean_3d(thumb_tip, to_xyz(idx))
+        out[f"to_{finger_name}_{idx}"] = raw_dist / scale
 
     return out
 
 
 def print_thumb_distances(distances, hand_index=0):
-    """把 3 个距离打印到命令行（3D 归一化距离）。"""
+    """把 3 个距离打印到命令行（默认：按手大小归一化后的无量纲距离）。"""
     keys_order = ["to_index_8", "to_middle_12", "to_ring_16"]
     parts = [f"{k}={distances[k]:.4f}" for k in keys_order if k in distances]
     print(f"[hand {hand_index}] " + ", ".join(parts))
