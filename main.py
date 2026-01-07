@@ -445,8 +445,22 @@ with vision.HandLandmarker.create_from_options(options) as landmarker:
         draw_hand_landmarks(image, result.hand_landmarks)
 
         cv2.imshow('MediaPipe Hands', image)
-        if cv2.waitKey(5) & 0xFF == 27:
+        # 读取键盘按键：支持 ESC 退出，按 'c' 或 'C' 清除已输入文本并重置 pending 状态
+        key = cv2.waitKey(5) & 0xFF
+        if key == 27:  # ESC
             break
+        elif key == ord('c') or key == ord('C'):
+            # 清除已提交文本与未提交的编码，并重置状态机内部计时，避免残留影响
+            try:
+                ime.text = ""
+                ime._digits = []
+                ime._last_input_ms = None
+                ime._last_press_ms = None
+                ime._last_key = None
+                ime._last_release_ms = None
+            except Exception:
+                # 如果 ime 不存在（极端情况），忽略
+                pass
 
     cap.release()
 cv2.destroyAllWindows()
