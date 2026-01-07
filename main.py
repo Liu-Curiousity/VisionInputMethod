@@ -29,6 +29,35 @@ def detect_touched_joints(distances, thresholds):
     return sorted(set(touched))
 
 
+def detect_closest_touched_joint(distances, thresholds):
+    """从多个候选里只选“最接近”的触摸点。
+
+    Returns:
+        tuple[int | None, float | None]: (joint_index, distance)
+        - 若没有任何距离低于各自阈值，返回 (None, None)
+    """
+
+    best_key = None
+    best_dist = None
+    for key, dist in distances.items():
+        thr = thresholds.get(key)
+        if thr is None:
+            continue
+        if dist < thr and (best_dist is None or dist < best_dist):
+            best_key = key
+            best_dist = dist
+
+    if best_key is None:
+        return None, None
+
+    try:
+        joint_idx = int(best_key.rsplit("_", 1)[-1])
+    except ValueError:
+        return None, None
+
+    return joint_idx, best_dist
+
+
 def overlay_touched_joints(image, touched_joint_indices):
     """在图像右上角显示触摸到的关节编号。"""
     if not touched_joint_indices:
@@ -233,11 +262,12 @@ with vision.HandLandmarker.create_from_options(options) as landmarker:
                 distances = compute_thumb_to_finger_tip_distances_3d(hand_landmarks)
                 print_thumb_distances(distances, hand_index=hi)
 
-                touched = detect_touched_joints(distances, TOUCH_THRESHOLDS)
-                if touched:
-                    touched_all.extend(touched)
+                # 只显示最接近（距离最小）且满足阈值的那个
+                joint_idx, _ = detect_closest_touched_joint(distances, TOUCH_THRESHOLDS)
+                if joint_idx is not None:
+                    touched_all.append(joint_idx)
 
-        # 在右上角显示触摸到的关节编号
+        # 在右上角显示触摸到的关节编号（只会显示一个：最接近的那个）
         overlay_touched_joints(image, sorted(set(touched_all)))
 
         # 绘制结果（只用 OpenCV 的 circle/line；骨架连接自行实现）
