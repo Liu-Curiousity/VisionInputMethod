@@ -22,21 +22,21 @@ IME_RELEASE_GAP_MS = 80
 
 
 class TernaryIME:
-    """三进制(0/1/2)输入法：三位编码映射到 a-z。
+    """三进制(0/1/2)输入法：三位编码映射到 a-z（以及 222 -> 空格）。
 
     - 0/1/2 分别由触摸 食指/中指/无名指 指尖产生
-    - 三位编码（base-3）：000->a, 001->b, ...
+    - 三位编码（base-3）：000->a, 001->b, ..., 222->' '
     - 空闲时间作为字母分隔：超过 idle_commit_ms 没有“按键事件”就提交
 
     这个类只依赖 (touched_joint_idx, now_ms)，与视觉检测/绘制解耦。
     """
 
     def __init__(
-            self,
-            idle_commit_ms=IME_IDLE_COMMIT_MS,
-            debounce_ms=IME_DEBOUNCE_MS,
-            release_gap_ms=IME_RELEASE_GAP_MS,
-            fingertip_to_digit=None,
+        self,
+        idle_commit_ms=IME_IDLE_COMMIT_MS,
+        debounce_ms=IME_DEBOUNCE_MS,
+        release_gap_ms=IME_RELEASE_GAP_MS,
+        fingertip_to_digit=None,
     ):
         self.idle_commit_ms = int(idle_commit_ms)
         self.debounce_ms = int(debounce_ms)
@@ -59,8 +59,12 @@ class TernaryIME:
         if len(digits) != 3:
             return None
         value = digits[0] * 9 + digits[1] * 3 + digits[2]
+        # 0..25 -> 'a'..'z'
         if 0 <= value < 26:
             return chr(ord('a') + value)
+        # 26 (i.e. 222 in base-3) -> space
+        if value == 26:
+            return ' '
         return None
 
     def _commit(self):
@@ -157,9 +161,9 @@ def overlay_ime_status(image, ime: TernaryIME):
 
 # 每个距离一个独立阈值（3D 归一化距离单位）。先全部给 0.1，后续你可以单独调。
 TOUCH_THRESHOLDS = {
-    "to_index_8": 0.55,
-    "to_middle_12": 0.55,
-    "to_ring_16": 0.55,
+    "to_index_8": 0.45,
+    "to_middle_12": 0.45,
+    "to_ring_16": 0.45,
 }
 
 
