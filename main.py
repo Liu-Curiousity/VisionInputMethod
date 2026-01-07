@@ -3,6 +3,73 @@ import mediapipe as mp
 from mediapipe.tasks import python
 from mediapipe.tasks.python import vision
 
+# 每个距离一个独立阈值（3D 归一化距离单位）。先全部给 0.1，后续你可以单独调。
+TOUCH_THRESHOLDS = {
+    # index
+    "to_index_6": 0.1,
+    "to_index_7": 0.1,
+    "to_index_8": 0.1,
+    # middle
+    "to_middle_10": 0.1,
+    "to_middle_11": 0.1,
+    "to_middle_12": 0.1,
+    # ring
+    "to_ring_14": 0.1,
+    "to_ring_15": 0.1,
+    "to_ring_16": 0.1,
+}
+
+
+def detect_touched_joints(distances, thresholds):
+    """根据距离与阈值判断触摸，返回被触摸的关节编号列表。"""
+    touched = []
+    for key, dist in distances.items():
+        thr = thresholds.get(key)
+        if thr is None:
+            continue
+        if dist < thr:
+            # key 形如 to_index_6 / to_middle_12
+            try:
+                joint_idx = int(key.rsplit("_", 1)[-1])
+                touched.append(joint_idx)
+            except ValueError:
+                # 忽略无法解析的 key
+                pass
+    return sorted(set(touched))
+
+
+def overlay_touched_joints(image, touched_joint_indices):
+    """在图像右上角显示触摸到的关节编号。"""
+    if not touched_joint_indices:
+        return
+
+    text = "Touch: " + ",".join(map(str, touched_joint_indices))
+
+    font = cv2.FONT_HERSHEY_SIMPLEX
+    font_scale = 0.9
+    thickness = 2
+
+    (text_w, text_h), baseline = cv2.getTextSize(text, font, font_scale, thickness)
+
+    margin = 10
+    x = max(margin, image.shape[1] - text_w - margin)
+    y = margin + text_h
+
+    # 先画一个半透明背景块（纯 OpenCV 实现）
+    pad = 6
+    x1, y1 = x - pad, y - text_h - pad
+    x2, y2 = x + text_w + pad, y + baseline + pad
+    x1, y1 = max(0, x1), max(0, y1)
+    x2, y2 = min(image.shape[1] - 1, x2), min(image.shape[0] - 1, y2)
+
+    overlay = image.copy()
+    cv2.rectangle(overlay, (x1, y1), (x2, y2), (0, 0, 0), -1)
+    alpha = 0.45
+    image[:] = cv2.addWeighted(overlay, alpha, image, 1 - alpha, 0)
+
+    # 再画文字
+    cv2.putText(image, text, (x, y), font, font_scale, (255, 255, 255), thickness, cv2.LINE_AA)
+
 
 def _euclidean_3d(p1, p2):
     dx = float(p1[0] - p2[0])
@@ -155,10 +222,18 @@ with vision.HandLandmarker.create_from_options(options) as landmarker:
         result = landmarker.detect_for_video(mp_image, frame_timestamp_ms)
 
         # 距离打印：拇指指尖到（食指/中指/无名指）三个关节，共 9 个 3D 距离
+        touched_all = []
         if result.hand_landmarks:
             for hi, hand_landmarks in enumerate(result.hand_landmarks):
                 distances = compute_thumb_to_finger_joint_distances_3d(hand_landmarks)
                 print_thumb_distances(distances, hand_index=hi)
+
+                touched = detect_touched_joints(distances, TOUCH_THRESHOLDS)
+                if touched:
+                    touched_all.extend(touched)
+
+        # 在右上角显示触摸到的关节编号
+        overlay_touched_joints(image, sorted(set(touched_all)))
 
         # 绘制结果（只用 OpenCV 的 circle/line；骨架连接自行实现）
         draw_hand_landmarks(image, result.hand_landmarks)
