@@ -3,6 +3,158 @@ import mediapipe as mp
 from mediapipe.tasks import python
 from mediapipe.tasks.python import vision
 
+# ===== Input Method (ternary) config =====
+# 触摸到哪个指尖 -> 哪个数字（食指/中指/无名指）
+FINGERTIP_TO_DIGIT = {
+    8: 0,
+    12: 1,
+    16: 2,
+}
+
+# 一段时间“无输入事件”（空闲）就提交当前字母
+IME_IDLE_COMMIT_MS = 700
+
+# 消抖：两次“按键记录”之间的最短间隔
+IME_DEBOUNCE_MS = 180
+
+# 松开后需要保持无触摸一小段时间才允许下一次按键
+IME_RELEASE_GAP_MS = 80
+
+
+class TernaryIME:
+    """三进制(0/1/2)输入法：三位编码映射到 a-z。
+
+    - 0/1/2 分别由触摸 食指/中指/无名指 指尖产生
+    - 三位编码（base-3）：000->a, 001->b, ...
+    - 空闲时间作为字母分隔：超过 idle_commit_ms 没有“按键事件”就提交
+
+    这个类只依赖 (touched_joint_idx, now_ms)，与视觉检测/绘制解耦。
+    """
+
+    def __init__(
+            self,
+            idle_commit_ms=IME_IDLE_COMMIT_MS,
+            debounce_ms=IME_DEBOUNCE_MS,
+            release_gap_ms=IME_RELEASE_GAP_MS,
+            fingertip_to_digit=None,
+    ):
+        self.idle_commit_ms = int(idle_commit_ms)
+        self.debounce_ms = int(debounce_ms)
+        self.release_gap_ms = int(release_gap_ms)
+        self.fingertip_to_digit = dict(fingertip_to_digit or FINGERTIP_TO_DIGIT)
+
+        self.text = ""  # 已提交文本
+        self._digits = []
+
+        self._last_input_ms = None
+        self._last_press_ms = None
+        self._last_key = None
+        self._last_release_ms = None
+
+    @property
+    def pending_code(self):
+        return "".join(str(d) for d in self._digits)
+
+    def _code_to_letter(self, digits):
+        if len(digits) != 3:
+            return None
+        value = digits[0] * 9 + digits[1] * 3 + digits[2]
+        if 0 <= value < 26:
+            return chr(ord('a') + value)
+        return None
+
+    def _commit(self):
+        if len(self._digits) != 3:
+            # 不足 3 位：丢弃（避免长时间半个编码卡住）
+            self._digits = []
+            return None
+
+        letter = self._code_to_letter(self._digits)
+        self._digits = []
+        if letter is not None:
+            self.text += letter
+        return letter
+
+    def update(self, touched_joint_idx, now_ms):
+        """更新状态机。
+
+        Returns:
+            dict: {"pressed": digit|None, "committed": letter|None}
+        """
+
+        events = {"pressed": None, "committed": None}
+
+        # idle commit
+        if self._last_input_ms is not None and (now_ms - self._last_input_ms) >= self.idle_commit_ms:
+            events["committed"] = self._commit()
+            self._last_input_ms = None
+            self._last_key = None
+
+        # no touch -> release
+        if touched_joint_idx is None:
+            self._last_key = None
+            self._last_release_ms = now_ms
+            return events
+
+        digit = self.fingertip_to_digit.get(int(touched_joint_idx))
+        if digit is None:
+            return events
+
+        # require a short release gap
+        if self._last_release_ms is not None and (now_ms - self._last_release_ms) < self.release_gap_ms:
+            return events
+
+        # same key held -> don't repeat
+        key = int(touched_joint_idx)
+        if self._last_key == key:
+            return events
+
+        # global debounce between presses
+        if self._last_press_ms is not None and (now_ms - self._last_press_ms) < self.debounce_ms:
+            return events
+
+        # record digit
+        if len(self._digits) < 3:
+            self._digits.append(digit)
+            self._last_input_ms = now_ms
+            self._last_press_ms = now_ms
+            self._last_key = key
+            events["pressed"] = digit
+
+        return events
+
+
+def overlay_ime_status(image, ime: TernaryIME):
+    """在左上角显示输入法状态（已输入文本 + 当前编码）。"""
+    font = cv2.FONT_HERSHEY_SIMPLEX
+    font_scale = 2.0
+    thickness = 4
+
+    lines = [
+        f"Text: {ime.text}",
+        f"Code: {ime.pending_code}",
+    ]
+
+    x = 10
+    y = 60
+
+    # 再画文字
+    for line in lines:
+        (text_w, text_h), baseline = cv2.getTextSize(line, font, font_scale, thickness)
+        # 先画一个半透明背景块（纯 OpenCV 实现）
+        pad = 6
+        x1, y1 = x - pad, y - text_h - pad
+        x2, y2 = x + text_w + pad, y + baseline + pad
+        x1, y1 = max(0, x1), max(0, y1)
+        x2, y2 = min(image.shape[1] - 1, x2), min(image.shape[0] - 1, y2)
+        overlay = image.copy()
+        cv2.rectangle(overlay, (x1, y1), (x2, y2), (0, 0, 0), -1)
+        alpha = 0.45
+        image[:] = cv2.addWeighted(overlay, alpha, image, 1 - alpha, 0)
+        cv2.putText(image, line, (x, y), font, font_scale, (255, 255, 255), thickness, cv2.LINE_AA)
+        y += 78
+
+
 # 每个距离一个独立阈值（3D 归一化距离单位）。先全部给 0.1，后续你可以单独调。
 TOUCH_THRESHOLDS = {
     "to_index_8": 0.55,
@@ -242,6 +394,9 @@ with vision.HandLandmarker.create_from_options(options) as landmarker:
 
     frame_timestamp_ms = 0  # 视频模式必须提供时间戳
 
+    # 输入法状态机（与手势检测解耦）
+    ime = TernaryIME()
+
     while cap.isOpened():
         success, image = cap.read()
         if not success:
@@ -249,26 +404,38 @@ with vision.HandLandmarker.create_from_options(options) as landmarker:
 
         # 镜像
         image = cv2.flip(image, -1)
-        frame_timestamp_ms += 1  # 递增时间戳（毫秒）
+
+        # VIDEO 模式要求时间戳单调递增，优先用摄像头提供的毫秒时间戳
+        ts = int(cap.get(cv2.CAP_PROP_POS_MSEC))
+        if ts > frame_timestamp_ms:
+            frame_timestamp_ms = ts
+        else:
+            frame_timestamp_ms += 1
 
         # 3. 处理帧数据（自动处理格式转换）
         mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=cv2.cvtColor(image, cv2.COLOR_BGR2RGB))
         result = landmarker.detect_for_video(mp_image, frame_timestamp_ms)
 
         # 距离打印：拇指指尖到（食指/中指/无名指）指尖，共 3 个 3D 距离
-        touched_all = []
+        touched_joint = None
         if result.hand_landmarks:
             for hi, hand_landmarks in enumerate(result.hand_landmarks):
                 distances = compute_thumb_to_finger_tip_distances_3d(hand_landmarks)
                 print_thumb_distances(distances, hand_index=hi)
 
-                # 只显示最接近（距离最小）且满足阈值的那个
+                # 只取最接近（距离最小）且满足阈值的那个
                 joint_idx, _ = detect_closest_touched_joint(distances, TOUCH_THRESHOLDS)
                 if joint_idx is not None:
-                    touched_all.append(joint_idx)
+                    touched_joint = joint_idx
+
+        # 输入法更新：把“当前触摸到的哪个指尖”喂给状态机
+        ime.update(touched_joint, frame_timestamp_ms)
 
         # 在右上角显示触摸到的关节编号（只会显示一个：最接近的那个）
-        overlay_touched_joints(image, sorted(set(touched_all)))
+        overlay_touched_joints(image, [touched_joint] if touched_joint is not None else [])
+
+        # 在左上角显示输入法状态（已输入文本 + 当前编码）
+        overlay_ime_status(image, ime)
 
         # 绘制结果（只用 OpenCV 的 circle/line；骨架连接自行实现）
         draw_hand_landmarks(image, result.hand_landmarks)
