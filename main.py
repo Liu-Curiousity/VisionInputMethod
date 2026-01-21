@@ -3,12 +3,13 @@ import mediapipe as mp
 from mediapipe.tasks import python
 from mediapipe.tasks.python import vision
 
-# ===== Input Method (ternary) config =====
-# 触摸到哪个指尖 -> 哪个数字（食指/中指/无名指）
+# ===== Input Method (quaternary) config =====
+# 触摸到哪个指尖 -> 哪个数字（食指/中指/无名指/小指）
 FINGERTIP_TO_DIGIT = {
     8: 0,
     12: 1,
     16: 2,
+    20: 3,
 }
 
 # 一段时间“无输入事件”（空闲）就提交当前字母
@@ -21,15 +22,21 @@ IME_DEBOUNCE_MS = 180
 IME_RELEASE_GAP_MS = 80
 
 
-class TernaryIME:
-    """三进制(0/1/2)输入法：三位编码映射到 a-z（以及 222 -> 空格）。
+class QuaternaryIME:
+    """四进制(0/1/2/3)输入法：三位编码映射到字符。
 
-    - 0/1/2 分别由触摸 食指/中指/无名指 指尖产生
-    - 三位编码（base-3）：000->a, 001->b, ..., 222->' '
-    - 空闲时间作为字母分隔：超过 idle_commit_ms 没有“按键事件”就提交
+    - 0/1/2/3 分别由触摸 食指/中指/无名指/小指 指尖产生
+    - 三位编码（base-4）：000..333 共 64 种
+    - 空闲时间作为字符分隔：超过 idle_commit_ms 没有“按键事件”就提交
+
+    默认映射：
+      - 000.. -> 按 value 递增映射：a-z(0-25), space(26), 0-9(27-36), . , ? !(37-41)
+      - 333 -> Backspace
 
     这个类只依赖 (touched_joint_idx, now_ms)，与视觉检测/绘制解耦。
     """
+
+    CODE_LEN = 3
 
     def __init__(
         self,
@@ -55,35 +62,77 @@ class TernaryIME:
     def pending_code(self):
         return "".join(str(d) for d in self._digits)
 
-    def _code_to_letter(self, digits):
-        if len(digits) != 3:
+    def _digits_to_value(self, digits):
+        if len(digits) != self.CODE_LEN:
             return None
-        value = digits[0] * 9 + digits[1] * 3 + digits[2]
-        # 0..25 -> 'a'..'z'
+        # base-4: d0*16 + d1*4 + d2
+        return int(digits[0]) * 16 + int(digits[1]) * 4 + int(digits[2])
+
+    def _code_to_action(self, digits):
+        """Return (kind, payload).
+
+        kind:
+          - "char": payload is a single character
+          - "backspace": payload is None
+        """
+        if len(digits) != self.CODE_LEN:
+            return None, None
+
+        # 333 reserved for backspace
+        if digits == [3, 3, 3]:
+            return "backspace", None
+
+        value = self._digits_to_value(digits)
+        if value is None:
+            return None, None
+
+        # Map 0..25 => a..z
         if 0 <= value < 26:
-            return chr(ord('a') + value)
-        # 26 (i.e. 222 in base-3) -> space
+            return "char", chr(ord('a') + value)
+        # 26 => space
         if value == 26:
-            return ' '
-        return None
+            return "char", ' '
+        # 27..36 => 0..9
+        if 27 <= value <= 36:
+            return "char", chr(ord('0') + (value - 27))
+        # 37..41 => . , ? !
+        punct = {
+            37: '.',
+            38: ',',
+            39: '?',
+            40: '!',
+            41: ':',
+        }
+        if value in punct:
+            return "char", punct[value]
+
+        # others unused
+        return None, None
 
     def _commit(self):
-        if len(self._digits) != 3:
-            # 不足 3 位：丢弃（避免长时间半个编码卡住）
+        if len(self._digits) != self.CODE_LEN:
+            # 不足位：丢弃（避免长时间半个编码卡住）
             self._digits = []
             return None
 
-        letter = self._code_to_letter(self._digits)
+        kind, payload = self._code_to_action(self._digits)
         self._digits = []
-        if letter is not None:
-            self.text += letter
-        return letter
+
+        if kind == "char" and payload is not None:
+            self.text += payload
+            return payload
+        if kind == "backspace":
+            if self.text:
+                self.text = self.text[:-1]
+            return "<BS>"
+
+        return None
 
     def update(self, touched_joint_idx, now_ms):
         """更新状态机。
 
         Returns:
-            dict: {"pressed": digit|None, "committed": letter|None}
+            dict: {"pressed": digit|None, "committed": str|None}
         """
 
         events = {"pressed": None, "committed": None}
@@ -118,34 +167,35 @@ class TernaryIME:
             return events
 
         # record digit
-        if len(self._digits) < 3:
-            self._digits.append(digit)
+        if len(self._digits) < self.CODE_LEN:
+            self._digits.append(int(digit))
             self._last_input_ms = now_ms
             self._last_press_ms = now_ms
             self._last_key = key
-            events["pressed"] = digit
+            events["pressed"] = int(digit)
 
         return events
 
 
-def overlay_ime_status(image, ime: TernaryIME):
+def overlay_ime_status(image, ime: QuaternaryIME):
     """在左上角显示输入法状态（已输入文本 + 当前编码）。"""
     font = cv2.FONT_HERSHEY_SIMPLEX
-    font_scale = 2.0
-    thickness = 4
+    font_scale = 1.5
+    thickness = 3
+
+    legend = "8=0 12=1 16=2 20=3 | 333=BS"
 
     lines = [
         f"Text: {ime.text}",
-        f"Code: {ime.pending_code}",
+        f"Code(base4,len3): {ime.pending_code}",
+        legend,
     ]
 
     x = 10
-    y = 60
+    y = 50
 
-    # 再画文字
     for line in lines:
         (text_w, text_h), baseline = cv2.getTextSize(line, font, font_scale, thickness)
-        # 先画一个半透明背景块（纯 OpenCV 实现）
         pad = 6
         x1, y1 = x - pad, y - text_h - pad
         x2, y2 = x + text_w + pad, y + baseline + pad
@@ -156,14 +206,15 @@ def overlay_ime_status(image, ime: TernaryIME):
         alpha = 0.45
         image[:] = cv2.addWeighted(overlay, alpha, image, 1 - alpha, 0)
         cv2.putText(image, line, (x, y), font, font_scale, (255, 255, 255), thickness, cv2.LINE_AA)
-        y += 78
+        y += int(58 * (font_scale / 1.5)) + 18
 
 
-# 每个距离一个独立阈值（3D 归一化距离单位）。先全部给 0.1，后续你可以单独调。
+# 每个距离一个独立阈值（3D 归一化距离单位）。后续你可以单独调。
 TOUCH_THRESHOLDS = {
     "to_index_8": 0.45,
     "to_middle_12": 0.45,
     "to_ring_16": 0.45,
+    "to_pinky_20": 0.50,
 }
 
 
@@ -272,23 +323,21 @@ def _hand_size_scale(hand_landmarks):
 
 
 def compute_thumb_to_finger_tip_distances_3d(hand_landmarks, *, normalize_by_hand_size=True):
-    """计算拇指指尖到（食指/中指/无名指）指尖的 3 个三维距离。
+    """计算拇指指尖到（食指/中指/无名指/小指）指尖的 4 个三维距离。
 
     默认会按“手的大小”做归一化：distance / hand_scale。
     这样同样的手势，手离镜头远近变化时，输出更稳定，阈值也更好调。
-
-    用 MediaPipe 返回的 (x, y, z) 归一化坐标直接算 3D 欧氏距离。
 
     点位：
     - 拇指指尖：4
     - 食指指尖：8
     - 中指指尖：12
     - 无名指指尖：16
+    - 小指指尖：20
 
     Returns:
         dict[str, float]:
-            to_index_8 / to_middle_12 / to_ring_16 三个键的距离。
-            若 normalize_by_hand_size=True，则是“按手大小归一化后”的无量纲值。
+            to_index_8 / to_middle_12 / to_ring_16 / to_pinky_20 四个键的距离。
     """
 
     def to_xyz(idx):
@@ -301,6 +350,7 @@ def compute_thumb_to_finger_tip_distances_3d(hand_landmarks, *, normalize_by_han
         "index": 8,
         "middle": 12,
         "ring": 16,
+        "pinky": 20,
     }
 
     scale = _hand_size_scale(hand_landmarks) if normalize_by_hand_size else 1.0
@@ -314,8 +364,8 @@ def compute_thumb_to_finger_tip_distances_3d(hand_landmarks, *, normalize_by_han
 
 
 def print_thumb_distances(distances, hand_index=0):
-    """把 3 个距离打印到命令行（默认：按手大小归一化后的无量纲距离）。"""
-    keys_order = ["to_index_8", "to_middle_12", "to_ring_16"]
+    """把距离打印到命令行（默认：按手大小归一化后的无量纲距离）。"""
+    keys_order = ["to_index_8", "to_middle_12", "to_ring_16", "to_pinky_20"]
     parts = [f"{k}={distances[k]:.4f}" for k in keys_order if k in distances]
     print(f"[hand {hand_index}] " + ", ".join(parts))
 
@@ -390,7 +440,7 @@ options = vision.HandLandmarkerOptions(
 # 2. 创建检测器实例
 with vision.HandLandmarker.create_from_options(options) as landmarker:
     # 处理摄像头输入
-    cap = cv2.VideoCapture(0)
+    cap = cv2.VideoCapture(1)
     # 设置分辨率
     cap.set(cv2.CAP_PROP_FRAME_WIDTH, 1920)
     cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 1080)
@@ -399,7 +449,7 @@ with vision.HandLandmarker.create_from_options(options) as landmarker:
     frame_timestamp_ms = 0  # 视频模式必须提供时间戳
 
     # 输入法状态机（与手势检测解耦）
-    ime = TernaryIME()
+    ime = QuaternaryIME()
 
     while cap.isOpened():
         success, image = cap.read()
@@ -407,7 +457,7 @@ with vision.HandLandmarker.create_from_options(options) as landmarker:
             break
 
         # 镜像
-        image = cv2.flip(image, -1)
+        # image = cv2.flip(image, -1)
 
         # VIDEO 模式要求时间戳单调递增，优先用摄像头提供的毫秒时间戳
         ts = int(cap.get(cv2.CAP_PROP_POS_MSEC))
@@ -420,7 +470,7 @@ with vision.HandLandmarker.create_from_options(options) as landmarker:
         mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=cv2.cvtColor(image, cv2.COLOR_BGR2RGB))
         result = landmarker.detect_for_video(mp_image, frame_timestamp_ms)
 
-        # 距离打印：拇指指尖到（食指/中指/无名指）指尖，共 3 个 3D 距离
+        # 距离打印：拇指指尖到（食指/中指/无名指/小指）指尖，共 4 个 3D 距离
         touched_joint = None
         if result.hand_landmarks:
             for hi, hand_landmarks in enumerate(result.hand_landmarks):
@@ -459,7 +509,6 @@ with vision.HandLandmarker.create_from_options(options) as landmarker:
                 ime._last_key = None
                 ime._last_release_ms = None
             except Exception:
-                # 如果 ime 不存在（极端情况），忽略
                 pass
 
     cap.release()
