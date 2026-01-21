@@ -3,197 +3,398 @@ import mediapipe as mp
 from mediapipe.tasks import python
 from mediapipe.tasks.python import vision
 
-# ===== Input Method (quaternary) config =====
+# ===== Pinyin Input Method (3x3 trinary + control key) config =====
 # 触摸到哪个指尖 -> 哪个数字（食指/中指/无名指/小指）
 FINGERTIP_TO_DIGIT = {
     8: 0,
     12: 1,
     16: 2,
-    20: 3,
+    20: 3,  # control
 }
 
-# 一段时间“无输入事件”（空闲）就提交当前字母
-IME_IDLE_COMMIT_MS = 700
+# 0/1/2 三进制三位码 => 27 个 token：a-z + SPECIAL
+TRINARY_CODE_LEN = 3
 
-# 消抖：两次“按键记录”之间的最短间隔
+# 时间参数
 IME_DEBOUNCE_MS = 180
-
-# 松开后需要保持无触摸一小段时间才允许下一次按键
 IME_RELEASE_GAP_MS = 80
 
+# control key timing
+CTRL_LONG_PRESS_MS = 520  # hold for backspace
+CTRL_DOUBLE_TAP_MS = 320  # two short presses within this count as double
 
-class QuaternaryIME:
-    """四进制(0/1/2/3)输入法：三位编码映射到字符。
+# 候选分页：每页 3 个，正好用 0/1/2 直选
+CANDIDATES_PER_PAGE = 3
 
-    - 0/1/2/3 分别由触摸 食指/中指/无名指/小指 指尖产生
-    - 三位编码（base-4）：000..333 共 64 种
-    - 空闲时间作为字符分隔：超过 idle_commit_ms 没有“按键事件”就提交
 
-    默认映射：
-      - 000.. -> 按 value 递增映射：a-z(0-25), space(26), 0-9(27-36), . , ? !(37-41)
-      - 333 -> Backspace
+def _trits_to_value(trits):
+    if len(trits) != TRINARY_CODE_LEN:
+        return None
+    return int(trits[0]) * 9 + int(trits[1]) * 3 + int(trits[2])
 
-    这个类只依赖 (touched_joint_idx, now_ms)，与视觉检测/绘制解耦。
+
+def _trits_to_token(trits):
+    """Map 000..221 => a..z, 222 => SPECIAL."""
+    v = _trits_to_value(trits)
+    if v is None:
+        return None
+    if 0 <= v < 26:
+        return chr(ord('a') + v)
+    if v == 26:
+        return "<SPECIAL>"  # 222
+    return None
+
+
+def _safe_import_pypinyin():
+    try:
+        from pypinyin import pinyin, Style  # type: ignore
+
+        return pinyin, Style
+    except Exception:
+        return None, None
+
+
+_PYPINYIN_PINYIN, _PYPINYIN_STYLE = _safe_import_pypinyin()
+
+
+def default_candidate_lookup(pinyin_str: str):
+    """A tiny offline candidate provider.
+
+    Priority:
+      1) If pypinyin is available, we generate candidate hanzi by matching common single-char
+         readings for each syllable and combining (best-effort).
+      2) Fallback to echo the pinyin string.
+
+    Note: This is intentionally lightweight. You can plug in a better dictionary later.
     """
+    pinyin_str = (pinyin_str or "").strip().lower()
+    if not pinyin_str:
+        return []
 
-    CODE_LEN = 3
+    # Very small built-in mapping for common syllables -> frequent chars.
+    # This makes the IME usable even without an external dict.
+    builtin = {
+        "ni": ["你", "尼", "呢"],
+        "hao": ["好", "号", "浩"],
+        "ma": ["吗", "妈", "马"],
+        "wo": ["我", "握", "窝"],
+        "shi": ["是", "时", "市"],
+        "de": ["的", "得", "德"],
+        "bu": ["不", "步", "布"],
+        "le": ["了", "乐", "勒"],
+        "ai": ["爱", "矮", "哀"],
+        "zhong": ["中", "种", "终"],
+        "guo": ["国", "过", "果"],
+    }
+
+    # If it's a single syllable and we know it, return quick candidates.
+    if pinyin_str in builtin:
+        return builtin[pinyin_str] + [pinyin_str]
+
+    # If pypinyin exists, try to convert to hanzi by treating the input as pinyin and
+    # returning a few best-effort combos for 1-2 syllables.
+    # pypinyin itself doesn't provide pinyin->hanzi, so we only do a tiny heuristic:
+    # split by apostrophe or space, and map each syllable through builtin table.
+    syllables = []
+    for part in pinyin_str.replace("'", " ").split():
+        if part:
+            syllables.append(part)
+
+    if syllables and all(s in builtin for s in syllables):
+        # Combine first candidates for each syllable to make 1-3 short phrases.
+        combos = []
+        for k in range(3):
+            phrase = "".join(builtin[s][k % len(builtin[s])] for s in syllables)
+            combos.append(phrase)
+        # De-dup while keeping order
+        out = []
+        for c in combos:
+            if c not in out:
+                out.append(c)
+        out.append(pinyin_str)
+        return out
+
+    # Fallback: show pinyin itself as candidate, so user can at least commit.
+    return [pinyin_str]
+
+
+class TrinaryPinyinIME:
+    """0/1/2 encode letters via 3-trit codes; 3 is a control key.
+
+    Input contract:
+      - update(touched_joint_idx, now_ms) is fed by gesture layer.
+      - It internally detects key press/release + control key short/double/long.
+
+    Behavior:
+      - Letters: every 3 trits decode into a-z; appended to pinyin_buffer.
+      - SPECIAL(222): refresh candidates (acts as syllable separator / candidate trigger).
+      - Control key (digit 3):
+          * short press: commit current candidate (or pinyin as-is)
+          * double tap: next candidates page
+          * long press: backspace (buffer first, else committed text)
+      - In candidates state, digit 0/1/2 on a new press selects candidate 1/2/3.
+    """
 
     def __init__(
         self,
-        idle_commit_ms=IME_IDLE_COMMIT_MS,
+        *,
         debounce_ms=IME_DEBOUNCE_MS,
         release_gap_ms=IME_RELEASE_GAP_MS,
+        ctrl_long_press_ms=CTRL_LONG_PRESS_MS,
+        ctrl_double_tap_ms=CTRL_DOUBLE_TAP_MS,
         fingertip_to_digit=None,
+        candidate_lookup=None,
     ):
-        self.idle_commit_ms = int(idle_commit_ms)
         self.debounce_ms = int(debounce_ms)
         self.release_gap_ms = int(release_gap_ms)
+        self.ctrl_long_press_ms = int(ctrl_long_press_ms)
+        self.ctrl_double_tap_ms = int(ctrl_double_tap_ms)
         self.fingertip_to_digit = dict(fingertip_to_digit or FINGERTIP_TO_DIGIT)
 
-        self.text = ""  # 已提交文本
-        self._digits = []
+        self.lookup_candidates = candidate_lookup or default_candidate_lookup
 
-        self._last_input_ms = None
+        self.text = ""  # committed output
+        self.pinyin_buffer = ""
+        self._pending_trits = []  # current unfinished 0/1/2 sequence
+
+        self.candidates = []
+        self.page_index = 0
+
+        # gesture-level debouncing
         self._last_press_ms = None
         self._last_key = None
         self._last_release_ms = None
 
+        # control key tracking
+        self._ctrl_pressed_since = None
+        self._ctrl_last_short_ms = None
+        self._ctrl_long_fired = False
+
+        self.last_event = ""
+
+        # When True, digit 0/1/2 presses will select candidate 1/2/3.
+        # When False (default), digit 0/1/2 always extend the trit code to produce letters.
+        self.selection_mode = False
+
     @property
     def pending_code(self):
-        return "".join(str(d) for d in self._digits)
+        return "".join(str(d) for d in self._pending_trits)
 
-    def _digits_to_value(self, digits):
-        if len(digits) != self.CODE_LEN:
-            return None
-        # base-4: d0*16 + d1*4 + d2
-        return int(digits[0]) * 16 + int(digits[1]) * 4 + int(digits[2])
+    def _refresh_candidates(self):
+        self.candidates = self.lookup_candidates(self.pinyin_buffer)
+        self.page_index = 0
+        # keep selection_mode as-is; opening selection should be explicit
 
-    def _code_to_action(self, digits):
-        """Return (kind, payload).
+    def _commit_text(self, s: str):
+        if not s:
+            return
+        self.text += s
 
-        kind:
-          - "char": payload is a single character
-          - "backspace": payload is None
-        """
-        if len(digits) != self.CODE_LEN:
-            return None, None
+    def _commit_current(self):
+        # If we have candidates, commit current page's first item (highlighted).
+        if self.candidates:
+            idx = self.page_index * CANDIDATES_PER_PAGE
+            if 0 <= idx < len(self.candidates):
+                self._commit_text(self.candidates[idx])
+                self.last_event = f"COMMIT:{self.candidates[idx]}"
+            else:
+                self._commit_text(self.pinyin_buffer)
+                self.last_event = f"COMMIT_RAW:{self.pinyin_buffer}"
+        else:
+            self._commit_text(self.pinyin_buffer)
+            if self.pinyin_buffer:
+                self.last_event = f"COMMIT_RAW:{self.pinyin_buffer}"
 
-        # 333 reserved for backspace
-        if digits == [3, 3, 3]:
-            return "backspace", None
+        self.pinyin_buffer = ""
+        self._pending_trits = []
+        self.candidates = []
+        self.page_index = 0
+        self.selection_mode = False
 
-        value = self._digits_to_value(digits)
-        if value is None:
-            return None, None
+    def _backspace(self):
+        if self._pending_trits:
+            self._pending_trits = self._pending_trits[:-1]
+            self.last_event = "BS:pending"
+            return
+        if self.pinyin_buffer:
+            self.pinyin_buffer = self.pinyin_buffer[:-1]
+            self.last_event = "BS:pinyin"
+            self._refresh_candidates() if self.pinyin_buffer else None
+            if not self.pinyin_buffer:
+                self.selection_mode = False
+            return
+        if self.text:
+            self.text = self.text[:-1]
+            self.last_event = "BS:text"
 
-        # Map 0..25 => a..z
-        if 0 <= value < 26:
-            return "char", chr(ord('a') + value)
-        # 26 => space
-        if value == 26:
-            return "char", ' '
-        # 27..36 => 0..9
-        if 27 <= value <= 36:
-            return "char", chr(ord('0') + (value - 27))
-        # 37..41 => . , ? !
-        punct = {
-            37: '.',
-            38: ',',
-            39: '?',
-            40: '!',
-            41: ':',
-        }
-        if value in punct:
-            return "char", punct[value]
+    def _page_next(self):
+        if not self.candidates:
+            self._refresh_candidates()
+        if not self.candidates:
+            return
+        pages = max(1, (len(self.candidates) + CANDIDATES_PER_PAGE - 1) // CANDIDATES_PER_PAGE)
+        self.page_index = (self.page_index + 1) % pages
+        self.last_event = f"PAGE:{self.page_index + 1}/{pages}"
 
-        # others unused
-        return None, None
+    def _select_candidate(self, local_index_0_based: int):
+        if not self.candidates:
+            self._refresh_candidates()
+        if not self.candidates:
+            return
+        idx = self.page_index * CANDIDATES_PER_PAGE + local_index_0_based
+        if 0 <= idx < len(self.candidates):
+            self._commit_text(self.candidates[idx])
+            self.last_event = f"SELECT:{local_index_0_based + 1}:{self.candidates[idx]}"
+            self.pinyin_buffer = ""
+            self._pending_trits = []
+            self.candidates = []
+            self.page_index = 0
+            self.selection_mode = False
 
-    def _commit(self):
-        if len(self._digits) != self.CODE_LEN:
-            # 不足位：丢弃（避免长时间半个编码卡住）
-            self._digits = []
-            return None
+    def _on_letter_token(self, token: str):
+        if token == "<SPECIAL>":
+            self._refresh_candidates()
+            self.last_event = "SPECIAL:refresh"
+            return
 
-        kind, payload = self._code_to_action(self._digits)
-        self._digits = []
+        if len(token) == 1 and 'a' <= token <= 'z':
+            self.pinyin_buffer += token
+            self.last_event = f"LETTER:{token}"
+            # auto refresh candidates as you type (optional but useful)
+            self._refresh_candidates()
 
-        if kind == "char" and payload is not None:
-            self.text += payload
-            return payload
-        if kind == "backspace":
-            if self.text:
-                self.text = self.text[:-1]
-            return "<BS>"
+    def _record_trit_and_maybe_decode(self, digit012: int):
+        self._pending_trits.append(int(digit012))
+        if len(self._pending_trits) == TRINARY_CODE_LEN:
+            token = _trits_to_token(self._pending_trits)
+            self._pending_trits = []
+            if token:
+                self._on_letter_token(token)
+            else:
+                self.last_event = "DECODE:invalid"
 
-        return None
+    def _gesture_press_allowed(self, now_ms: int):
+        if self._last_release_ms is not None and (now_ms - self._last_release_ms) < self.release_gap_ms:
+            return False
+        if self._last_press_ms is not None and (now_ms - self._last_press_ms) < self.debounce_ms:
+            return False
+        return True
+
+    def _handle_control_release(self, now_ms: int):
+        # long press already fired: don't also treat as short.
+        if self._ctrl_pressed_since is None:
+            return
+        self._ctrl_pressed_since = None
+
+        if self._ctrl_long_fired:
+            self._ctrl_long_fired = False
+            return
+
+        # short press; check double tap
+        if self._ctrl_last_short_ms is not None and (now_ms - self._ctrl_last_short_ms) <= self.ctrl_double_tap_ms:
+            self._ctrl_last_short_ms = None
+            self._page_next()
+            # if we are paging, we are in an explicit candidate navigation context
+            if self.candidates:
+                self.selection_mode = True
+            return
+
+        self._ctrl_last_short_ms = now_ms
+
+        # If we already opened selection, short press commits the highlighted candidate.
+        # Otherwise, short press opens selection (if candidates exist), or commits raw pinyin.
+        if self.selection_mode and self.candidates:
+            self._commit_current()
+            return
+
+        if not self.candidates and self.pinyin_buffer:
+            self._refresh_candidates()
+
+        if self.candidates:
+            self.selection_mode = True
+            self.last_event = "CTRL:open_select"
+            return
+
+        self._commit_current()
 
     def update(self, touched_joint_idx, now_ms):
-        """更新状态机。
+        """Update with current touched joint (or None). Returns view-model events."""
+        # handle control long-press while held
+        if self._ctrl_pressed_since is not None and not self._ctrl_long_fired:
+            if (now_ms - self._ctrl_pressed_since) >= self.ctrl_long_press_ms:
+                self._ctrl_long_fired = True
+                self._backspace()
 
-        Returns:
-            dict: {"pressed": digit|None, "committed": str|None}
-        """
-
-        events = {"pressed": None, "committed": None}
-
-        # idle commit
-        if self._last_input_ms is not None and (now_ms - self._last_input_ms) >= self.idle_commit_ms:
-            events["committed"] = self._commit()
-            self._last_input_ms = None
-            self._last_key = None
-
-        # no touch -> release
+        # release path
         if touched_joint_idx is None:
+            if self._last_key is not None:
+                # if last key was control, process release
+                if self._last_key == 20:
+                    self._handle_control_release(now_ms)
             self._last_key = None
             self._last_release_ms = now_ms
-            return events
+            return
 
         digit = self.fingertip_to_digit.get(int(touched_joint_idx))
         if digit is None:
-            return events
+            return
 
-        # require a short release gap
-        if self._last_release_ms is not None and (now_ms - self._last_release_ms) < self.release_gap_ms:
-            return events
-
-        # same key held -> don't repeat
         key = int(touched_joint_idx)
         if self._last_key == key:
-            return events
+            return
 
-        # global debounce between presses
-        if self._last_press_ms is not None and (now_ms - self._last_press_ms) < self.debounce_ms:
-            return events
+        if not self._gesture_press_allowed(now_ms):
+            return
 
-        # record digit
-        if len(self._digits) < self.CODE_LEN:
-            self._digits.append(int(digit))
-            self._last_input_ms = now_ms
-            self._last_press_ms = now_ms
-            self._last_key = key
-            events["pressed"] = int(digit)
+        self._last_press_ms = now_ms
+        self._last_key = key
 
-        return events
+        # control key press
+        if digit == 3:
+            self._ctrl_pressed_since = now_ms
+            self._ctrl_long_fired = False
+            self.last_event = "CTRL:press"
+            return
+
+        # Candidate selection ONLY when explicitly opened.
+        if self.selection_mode and self.candidates:
+            self._select_candidate(int(digit))
+            return
+
+        # composing: record trit
+        self._record_trit_and_maybe_decode(int(digit))
 
 
-def overlay_ime_status(image, ime: QuaternaryIME):
-    """在左上角显示输入法状态（已输入文本 + 当前编码）。"""
+def overlay_ime_status(image, ime: TrinaryPinyinIME):
+    """在左上角显示输入法状态（已上屏文本 + 拼音缓冲 + 候选）。"""
     font = cv2.FONT_HERSHEY_SIMPLEX
-    font_scale = 1.5
-    thickness = 3
+    font_scale = 1.1
+    thickness = 2
 
-    legend = "8=0 12=1 16=2 20=3 | 333=BS"
+    # candidates current page
+    cand_line = "Candidates: (none)"
+    if ime.candidates:
+        start = ime.page_index * CANDIDATES_PER_PAGE
+        page = ime.candidates[start : start + CANDIDATES_PER_PAGE]
+        parts = []
+        for i, c in enumerate(page, start=1):
+            parts.append(f"{i}.{c}")
+        pages = max(1, (len(ime.candidates) + CANDIDATES_PER_PAGE - 1) // CANDIDATES_PER_PAGE)
+        cand_line = f"Candidates({ime.page_index + 1}/{pages}): " + " ".join(parts)
+
+    legend = "0/1/2=trits | 222=SPECIAL(refresh) | 3=open/select  3x2=page  3 hold=BS"
 
     lines = [
         f"Text: {ime.text}",
-        f"Code(base4,len3): {ime.pending_code}",
+        f"Pinyin: {ime.pinyin_buffer}",
+        f"Pending trits: {ime.pending_code}",
+        cand_line,
+        f"SelectMode: {ime.selection_mode}",
+        f"Last: {ime.last_event}",
         legend,
     ]
 
-    x = 10
-    y = 50
-
+    x, y = 10, 40
     for line in lines:
         (text_w, text_h), baseline = cv2.getTextSize(line, font, font_scale, thickness)
         pad = 6
@@ -206,7 +407,7 @@ def overlay_ime_status(image, ime: QuaternaryIME):
         alpha = 0.45
         image[:] = cv2.addWeighted(overlay, alpha, image, 1 - alpha, 0)
         cv2.putText(image, line, (x, y), font, font_scale, (255, 255, 255), thickness, cv2.LINE_AA)
-        y += int(58 * (font_scale / 1.5)) + 18
+        y += int(32 * (font_scale / 1.1)) + 10
 
 
 # 每个距离一个独立阈值（3D 归一化距离单位）。后续你可以单独调。
@@ -428,88 +629,95 @@ def draw_hand_landmarks(
             cv2.circle(image, (x, y), point_radius, point_color, -1)
 
 
-# 1. 配置检测器
-options = vision.HandLandmarkerOptions(
-    base_options=python.BaseOptions(model_asset_path="hand_landmarker.task"),
-    running_mode=vision.RunningMode.VIDEO,  # 视频模式自动优化追踪
-    num_hands=1,
-    min_hand_detection_confidence=0.7,
-    min_tracking_confidence=0.5
-)
+if __name__ == "__main__":
+    # 1. 配置检测器
+    options = vision.HandLandmarkerOptions(
+        base_options=python.BaseOptions(model_asset_path="hand_landmarker.task"),
+        running_mode=vision.RunningMode.VIDEO,  # 视频模式自动优化追踪
+        num_hands=1,
+        min_hand_detection_confidence=0.7,
+        min_tracking_confidence=0.5
+    )
 
-# 2. 创建检测器实例
-with vision.HandLandmarker.create_from_options(options) as landmarker:
-    # 处理摄像头输入
-    cap = cv2.VideoCapture(1)
-    # 设置分辨率
-    cap.set(cv2.CAP_PROP_FRAME_WIDTH, 1920)
-    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 1080)
-    cv2.namedWindow('MediaPipe Hands', cv2.WINDOW_NORMAL)
+    # 2. 创建检测器实例
+    with vision.HandLandmarker.create_from_options(options) as landmarker:
+        # 处理摄像头输入
+        cap = cv2.VideoCapture(1)
+        # 设置分辨率
+        cap.set(cv2.CAP_PROP_FRAME_WIDTH, 1920)
+        cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 1080)
+        cv2.namedWindow('MediaPipe Hands', cv2.WINDOW_NORMAL)
 
-    frame_timestamp_ms = 0  # 视频模式必须提供时间戳
+        frame_timestamp_ms = 0  # 视频模式必须提供时间戳
 
-    # 输入法状态机（与手势检测解耦）
-    ime = QuaternaryIME()
+        # 输入法状态机（与手势检测解耦）
+        ime = TrinaryPinyinIME()
 
-    while cap.isOpened():
-        success, image = cap.read()
-        if not success:
-            break
+        while cap.isOpened():
+            success, image = cap.read()
+            if not success:
+                break
 
-        # 镜像
-        # image = cv2.flip(image, -1)
+            # 镜像
+            # image = cv2.flip(image, -1)
 
-        # VIDEO 模式要求时间戳单调递增，优先用摄像头提供的毫秒时间戳
-        ts = int(cap.get(cv2.CAP_PROP_POS_MSEC))
-        if ts > frame_timestamp_ms:
-            frame_timestamp_ms = ts
-        else:
-            frame_timestamp_ms += 1
+            # VIDEO 模式要求时间戳单调递增，优先用摄像头提供的毫秒时间戳
+            ts = int(cap.get(cv2.CAP_PROP_POS_MSEC))
+            if ts > frame_timestamp_ms:
+                frame_timestamp_ms = ts
+            else:
+                frame_timestamp_ms += 1
 
-        # 3. 处理帧数据（自动处理格式转换）
-        mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=cv2.cvtColor(image, cv2.COLOR_BGR2RGB))
-        result = landmarker.detect_for_video(mp_image, frame_timestamp_ms)
+            # 3. 处理帧数据（自动处理格式转换）
+            mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=cv2.cvtColor(image, cv2.COLOR_BGR2RGB))
+            result = landmarker.detect_for_video(mp_image, frame_timestamp_ms)
 
-        # 距离打印：拇指指尖到（食指/中指/无名指/小指）指尖，共 4 个 3D 距离
-        touched_joint = None
-        if result.hand_landmarks:
-            for hi, hand_landmarks in enumerate(result.hand_landmarks):
-                distances = compute_thumb_to_finger_tip_distances_3d(hand_landmarks)
-                print_thumb_distances(distances, hand_index=hi)
+            # 距离打印：拇指指尖到（食指/中指/无名指/小指）指尖，共 4 个 3D 距离
+            touched_joint = None
+            if result.hand_landmarks:
+                for hi, hand_landmarks in enumerate(result.hand_landmarks):
+                    distances = compute_thumb_to_finger_tip_distances_3d(hand_landmarks)
+                    print_thumb_distances(distances, hand_index=hi)
 
-                # 只取最接近（距离最小）且满足阈值的那个
-                joint_idx, _ = detect_closest_touched_joint(distances, TOUCH_THRESHOLDS)
-                if joint_idx is not None:
-                    touched_joint = joint_idx
+                    # 只取最接近（距离最小）且满足阈值的那个
+                    joint_idx, _ = detect_closest_touched_joint(distances, TOUCH_THRESHOLDS)
+                    if joint_idx is not None:
+                        touched_joint = joint_idx
 
-        # 输入法更新：把“当前触摸到的哪个指尖”喂给状态机
-        ime.update(touched_joint, frame_timestamp_ms)
+            # 输入法更新：把“当前触摸到的哪个指尖”喂给状态机
+            ime.update(touched_joint, frame_timestamp_ms)
 
-        # 在右上角显示触摸到的关节编号（只会显示一个：最接近的那个）
-        overlay_touched_joints(image, [touched_joint] if touched_joint is not None else [])
+            # 在右上角显示触摸到的关节编号（只会显示一个：最接近的那个）
+            overlay_touched_joints(image, [touched_joint] if touched_joint is not None else [])
 
-        # 在左上角显示输入法状态（已输入文本 + 当前编码）
-        overlay_ime_status(image, ime)
+            # 在左上角显示输入法状态（已上屏文本 + 拼音缓冲 + 候选）
+            overlay_ime_status(image, ime)
 
-        # 绘制结果（只用 OpenCV 的 circle/line；骨架连接自行实现）
-        draw_hand_landmarks(image, result.hand_landmarks)
+            # 绘制结果（只用 OpenCV 的 circle/line；骨架连接自行实现）
+            draw_hand_landmarks(image, result.hand_landmarks)
 
-        cv2.imshow('MediaPipe Hands', image)
-        # 读取键盘按键：支持 ESC 退出，按 'c' 或 'C' 清除已输入文本并重置 pending 状态
-        key = cv2.waitKey(5) & 0xFF
-        if key == 27:  # ESC
-            break
-        elif key == ord('c') or key == ord('C'):
-            # 清除已提交文本与未提交的编码，并重置状态机内部计时，避免残留影响
-            try:
-                ime.text = ""
-                ime._digits = []
-                ime._last_input_ms = None
-                ime._last_press_ms = None
-                ime._last_key = None
-                ime._last_release_ms = None
-            except Exception:
-                pass
+            cv2.imshow('MediaPipe Hands', image)
+            # 读取键盘按键：支持 ESC 退出，按 'c' 或 'C' 清除已输入文本并重置 pending 状态
+            key = cv2.waitKey(5) & 0xFF
+            if key == 27:  # ESC
+                break
+            elif key == ord('c') or key == ord('C'):
+                # 清除已上屏文本与拼音缓冲，并重置状态机内部计时，避免残留影响
+                try:
+                    ime.text = ""
+                    ime.pinyin_buffer = ""
+                    ime._pending_trits = []
+                    ime.candidates = []
+                    ime.page_index = 0
+                    ime._last_press_ms = None
+                    ime._last_key = None
+                    ime._last_release_ms = None
+                    ime._ctrl_pressed_since = None
+                    ime._ctrl_last_short_ms = None
+                    ime._ctrl_long_fired = False
+                    ime.last_event = ""
+                except Exception:
+                    pass
 
-    cap.release()
-cv2.destroyAllWindows()
+        cap.release()
+    cv2.destroyAllWindows()
