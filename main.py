@@ -3,6 +3,14 @@ import mediapipe as mp
 from mediapipe.tasks import python
 from mediapipe.tasks.python import vision
 
+# Unicode text rendering helper (fixes Chinese showing as ??? in OpenCV)
+try:
+    from cjk_text import get_text_size as _cjk_get_text_size
+    from cjk_text import put_text_unicode as _cjk_put_text
+except Exception:  # pragma: no cover
+    _cjk_get_text_size = None
+    _cjk_put_text = None
+
 # ===== Pinyin Input Method (3x3 trinary + control key) config =====
 # 触摸到哪个指尖 -> 哪个数字（食指/中指/无名指/小指）
 FINGERTIP_TO_DIGIT = {
@@ -396,7 +404,13 @@ def overlay_ime_status(image, ime: TrinaryPinyinIME):
 
     x, y = 10, 40
     for line in lines:
-        (text_w, text_h), baseline = cv2.getTextSize(line, font, font_scale, thickness)
+        # Use PIL measurement when available (for CJK), else fallback to OpenCV.
+        if _cjk_get_text_size is not None:
+            text_w, text_h = _cjk_get_text_size(line, font_size=28)
+            baseline = 8
+        else:
+            (text_w, text_h), baseline = cv2.getTextSize(line, font, font_scale, thickness)
+
         pad = 6
         x1, y1 = x - pad, y - text_h - pad
         x2, y2 = x + text_w + pad, y + baseline + pad
@@ -406,7 +420,13 @@ def overlay_ime_status(image, ime: TrinaryPinyinIME):
         cv2.rectangle(overlay, (x1, y1), (x2, y2), (0, 0, 0), -1)
         alpha = 0.45
         image[:] = cv2.addWeighted(overlay, alpha, image, 1 - alpha, 0)
-        cv2.putText(image, line, (x, y), font, font_scale, (255, 255, 255), thickness, cv2.LINE_AA)
+
+        if _cjk_put_text is not None:
+            # Pillow uses top-left origin; adjust y to match the previous OpenCV baseline usage.
+            _cjk_put_text(image, line, (x, y - text_h), font_size=28, color=(255, 255, 255))
+        else:
+            cv2.putText(image, line, (x, y), font, font_scale, (255, 255, 255), thickness, cv2.LINE_AA)
+
         y += int(32 * (font_scale / 1.1)) + 10
 
 
@@ -477,7 +497,11 @@ def overlay_touched_joints(image, touched_joint_indices):
     font_scale = 1.5
     thickness = 2
 
-    (text_w, text_h), baseline = cv2.getTextSize(text, font, font_scale, thickness)
+    if _cjk_get_text_size is not None:
+        text_w, text_h = _cjk_get_text_size(text, font_size=36)
+        baseline = 8
+    else:
+        (text_w, text_h), baseline = cv2.getTextSize(text, font, font_scale, thickness)
 
     margin = 10
     x = max(margin, image.shape[1] - text_w - margin)
@@ -496,7 +520,10 @@ def overlay_touched_joints(image, touched_joint_indices):
     image[:] = cv2.addWeighted(overlay, alpha, image, 1 - alpha, 0)
 
     # 再画文字
-    cv2.putText(image, text, (x, y), font, font_scale, (255, 255, 255), thickness, cv2.LINE_AA)
+    if _cjk_put_text is not None:
+        _cjk_put_text(image, text, (x, y - text_h), font_size=36, color=(255, 255, 255))
+    else:
+        cv2.putText(image, text, (x, y), font, font_scale, (255, 255, 255), thickness, cv2.LINE_AA)
 
 
 def _euclidean_3d(p1, p2):
